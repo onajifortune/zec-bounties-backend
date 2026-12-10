@@ -288,6 +288,15 @@ async function isGoldStarOrAbove(userId) {
   return completed >= GOLD_STAR_THRESHOLD;
 }
 
+async function isCurrentAssignee(tx, bounty, userId) {
+  if (bounty.assignee === userId) return true;
+  const row = await tx.bountyAssignee.findUnique({
+    where: { bountyId_userId: { bountyId: bounty.id, userId } },
+    select: { userId: true },
+  });
+  return !!row;
+}
+
 // Same contract as isGoldStarOrAbove: an explicit avatar:N admin override
 // wins over the live DONE count when the platform is in threshold mode.
 async function hasCompletedEnoughToPost(userId) {
@@ -1806,7 +1815,7 @@ router.post("/:id/submit", authenticate, async (req, res) => {
                 ...(isProxy && { meta: { submittedFor: userId } }),
               },
 
-              include: { actor: { select: USER_SELECT_BASIC } },
+              include: { actor: { select: USER_SELECT } },
             });
             return { workSubmission, updatedBounty, activityRow };
           },
@@ -2045,6 +2054,21 @@ router.patch(
               let newBountyStatus = submission.bounty.status;
 
               if (status === "approved") {
+                // Approval makes the submitter the payee, so they must still
+                // be on the roster.
+                if (
+                  !(await isCurrentAssignee(
+                    tx,
+                    submission.bounty,
+                    submission.submittedBy,
+                  ))
+                ) {
+                  return {
+                    statusCode: 409,
+                    error:
+                      "Cannot approve: the submitter is no longer assigned to this bounty",
+                  };
+                }
                 if (submission.bounty.status !== "DONE") {
                   newBountyStatus = "DONE";
                 }
@@ -2177,6 +2201,7 @@ router.patch(
 // that save, so it now behaves like a normal fresh submission again.
 router.patch("/submissions/:submissionId", authenticate, async (req, res) => {
   const editConflict = new Error("submission-edit-conflict");
+  const notAssigned = new Error("submission-edit-not-assigned");
   try {
     const { submissionId } = req.params;
     const { description, deliverableUrl } = req.body;
@@ -2228,6 +2253,20 @@ router.patch("/submissions/:submissionId", authenticate, async (req, res) => {
     const wasRevision = submission.status === "needs_revision";
 
     const [updated, updatedBounty] = await prisma.$transaction(async (tx) => {
+      // The submitter is the implicit payee, so they must still be on the
+      // roster. Check submittedBy, not userId, so an admin filing on behalf
+      // of someone is held to the same rule.
+      const bounty = await tx.bounty.findUnique({
+        where: { id: submission.bountyId },
+        select: { id: true, assignee: true },
+      });
+      if (
+        !bounty ||
+        !(await isCurrentAssignee(tx, bounty, submission.submittedBy))
+      ) {
+        throw notAssigned;
+      }
+
       // Recheck eligibility in the write itself: a review may have committed
       // since the initial read, even while an edit was waiting for this row.
       const edited = await tx.workSubmission.updateMany({
@@ -2309,6 +2348,11 @@ router.patch("/submissions/:submissionId", authenticate, async (req, res) => {
       ...(updatedBounty && { bounty: updatedBounty }),
     });
   } catch (error) {
+    if (error === notAssigned) {
+      return res
+        .status(403)
+        .json({ error: "You are not assigned to this bounty" });
+    }
     if (error === editConflict) {
       return res.status(409).json({
         error:
