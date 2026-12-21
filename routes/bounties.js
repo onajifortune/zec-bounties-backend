@@ -65,6 +65,7 @@ const {
   WeeklyBountyQuotaError,
   requireTaskCreation,
   validateBountyChain,
+  notifyAdmins,
 } = require("../utils/bountyHelpers");
 const {
   userIdentityWhere,
@@ -3550,7 +3551,7 @@ router.patch(
       // list/detail caches.
       await Promise.all([bumpVersion("bounties"), delCache("stats:totals")]);
 
-      sendRealtimeUpdate(
+      await notifyAdmins(
         "bounties_exported",
         { bountyIds: acceptedIds, exportedAt },
         req.user.id,

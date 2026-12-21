@@ -396,6 +396,23 @@ const requireTaskCreation = async (req, res, next) => {
   }
 };
 
+async function notifyAdmins(type, payload, excludeUserId) {
+  try {
+    const admins = await prisma.user.findMany({
+      where: { role: "ADMIN" },
+      select: { id: true },
+    });
+    sendRealtimeUpdate(
+      type,
+      payload,
+      excludeUserId,
+      admins.map((a) => a.id),
+    );
+  } catch (err) {
+    console.error(`Realtime ${type} not sent:`, err);
+  }
+}
+
 module.exports = {
   shouldSendEmails,
   sendMailIfEnabled,
@@ -415,4 +432,5 @@ module.exports = {
   WeeklyBountyQuotaError,
   requireTaskCreation,
   validateBountyChain,
+  notifyAdmins,
 };

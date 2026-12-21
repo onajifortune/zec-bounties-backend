@@ -1935,15 +1935,31 @@ router.patch("/:teamId", authenticate, async (req, res) => {
     if (description !== undefined)
       data.description = description?.trim() || null;
     if (isPrivate !== undefined) data.isPrivate = !!isPrivate;
-    if (twitterUrl !== undefined) data.twitterUrl = twitterUrl?.trim() || null;
-    if (discordUrl !== undefined) data.discordUrl = discordUrl?.trim() || null;
+
+    // Validate every provided link before anything is written. An empty value
+    // still clears the link (value: null), same as before.
+    const linkResults = [];
+    if (twitterUrl !== undefined) {
+      const r = normalizeHttpUrl(twitterUrl);
+      linkResults.push(r);
+      data.twitterUrl = r.value;
+    }
+    if (discordUrl !== undefined) {
+      const r = normalizeHttpUrl(discordUrl);
+      linkResults.push(r);
+      data.discordUrl = r.value;
+    }
     if (additionalLinks !== undefined) {
-      data.additionalLinks = Array.isArray(additionalLinks)
-        ? additionalLinks
-            .map((l) => (typeof l === "string" ? l.trim() : ""))
-            .filter(Boolean)
-            .slice(0, 10)
-        : [];
+      const extras = (Array.isArray(additionalLinks) ? additionalLinks : [])
+        .filter((l) => typeof l === "string" && l.trim())
+        .slice(0, 10)
+        .map(normalizeHttpUrl);
+      linkResults.push(...extras);
+      data.additionalLinks = extras.map((r) => r.value);
+    }
+    const badLink = linkResults.find((r) => !r.ok);
+    if (badLink) {
+      return res.status(400).json({ error: badLink.error });
     }
 
     const team = await prisma.team.update({
