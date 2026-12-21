@@ -151,6 +151,9 @@ router.get("/github/callback", async (req, res) => {
       });
 
       if (byEmail) {
+        if (isOtherGithubAccount(byEmail, githubId)) {
+          return res.redirect(`${FRONTEND_URL}/login?error=account_mismatch`);
+        }
         // A verified provider email is the account key. Attach GitHub to the
         // existing account so either provider can be used on future logins.
         user = await prisma.user.update({
@@ -197,7 +200,14 @@ router.get("/discord", (req, res) => {
   const start = (linkUserId = null) => {
     const state = crypto.randomBytes(16).toString("hex");
     res.cookie("dc_state", state, STATE_COOKIE);
-    if (linkUserId) res.cookie("dc_link_user", linkUserId, STATE_COOKIE);
+    if (linkUserId)
+      res.cookie(
+        "dc_link_user",
+        jwt.sign({ purpose: "dc_link", uid: linkUserId, state }, SECRET, {
+          expiresIn: "10m",
+        }),
+        STATE_COOKIE,
+      );
     else res.clearCookie("dc_link_user");
 
     const params = new URLSearchParams({
@@ -226,8 +236,19 @@ router.get("/discord/callback", async (req, res) => {
     return res.redirect(`${FRONTEND_URL}/login?error=oauth_failed`);
   }
   res.clearCookie("dc_state");
-  const linkUserId = req.cookies?.dc_link_user || null;
+  let linkUserId = null;
+  const rawLink = req.cookies?.dc_link_user;
   res.clearCookie("dc_link_user");
+  if (rawLink) {
+    try {
+      const link = jwt.verify(rawLink, SECRET, { algorithms: ["HS256"] });
+      if (link.purpose !== "dc_link" || link.state !== state)
+        throw new Error("bad link");
+      linkUserId = link.uid;
+    } catch {
+      return res.redirect(`${FRONTEND_URL}/login?error=oauth_failed`);
+    }
+  }
 
   if (error || !code) {
     return res.redirect(
@@ -257,8 +278,9 @@ router.get("/discord/callback", async (req, res) => {
       username,
       global_name,
       email,
+      verified,
     } = discordUser.data;
-    if (!email) {
+    if (!email || verified !== true) {
       return res.redirect(`${FRONTEND_URL}/login?error=no_email`);
     }
 
@@ -278,6 +300,12 @@ router.get("/discord/callback", async (req, res) => {
     } else if (user && emailUser && user.id !== emailUser.id) {
       return res.redirect(`${FRONTEND_URL}/login?error=account_mismatch`);
     } else if (!user) {
+      if (
+        emailUser?.discordUserId &&
+        emailUser.discordUserId !== discordUserId
+      ) {
+        return res.redirect(`${FRONTEND_URL}/login?error=account_mismatch`);
+      }
       user = emailUser;
     }
 

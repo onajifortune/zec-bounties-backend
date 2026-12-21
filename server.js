@@ -13,6 +13,15 @@ const prisma = require("./prisma/client");
 const { connectRedis } = require("./config/redis");
 const { startDeadlineReminderJob } = require("./utils/deadlineReminders");
 const cookieParser = require("cookie-parser");
+const helmet = require("helmet");
+const {
+  globalLimiter,
+  authFlowLimiter,
+  otpLimiter,
+  heavyLimiter,
+  applyLimiter,
+  publicReadLimiter,
+} = require("./middleware/rateLimits");
 
 const app = express();
 const server = createServer(app);
@@ -20,7 +29,14 @@ const FRONTEND_URL = process.env.FRONTEND_URL || "http://localhost:3000";
 
 const allowedOrigins = [FRONTEND_URL];
 
+// Behind nginx, Cloudflare, Render etc. every request shares the proxy's IP
+// unless Express is told how many proxy hops to trust.
+const hops = Number(process.env.TRUST_PROXY_HOPS);
+if (hops > 0) app.set("trust proxy", hops);
+
+app.use(helmet());
 app.use(cors({ origin: allowedOrigins, credentials: true }));
+app.use(globalLimiter);
 app.use(express.json({ limit: "2mb" }));
 app.use(cookieParser());
 
@@ -30,6 +46,16 @@ app.get("/", (req, res) => {
     endpoints: ["/auth", "/api/bounties", "/api/transactions"],
   });
 });
+
+// ── Rate limits for expensive or abusable endpoints ──
+app.use(["/auth/github", "/auth/discord"], authFlowLimiter);
+app.use("/auth/recovery", otpLimiter);
+app.use(["/auth/verify-zaddress", "/auth/verify-uaddress"], heavyLimiter);
+app.post(["/api/transactions/accounts", "/api/zcash/params"], heavyLimiter);
+app.use("/api/zcash/test-connection", heavyLimiter);
+app.use("/api/bounties/apply", applyLimiter);
+app.get("/api/users/:idOrNickname/public", publicReadLimiter);
+app.get("/api/teams/:teamId/overview", publicReadLimiter);
 
 app.use("/auth", require("./routes/auth"));
 app.use("/api/bounties", hideOtherUsersEmails);
@@ -54,20 +80,20 @@ app.use("/api/payout-keys", require("./routes/payoutKeys.routes"));
 // client can no longer just claim a userId.
 const wss = new WebSocketServer({
   server,
+  maxPayload: 16 * 1024, // ws default is 100 MiB
   verifyClient: async (info, done) => {
     try {
-      const url = new URL(info.req.url, `http://${info.req.headers.host}`);
-      // Accept the token either as ?token=... or via Sec-WebSocket-Protocol,
-      // since browsers can't set custom headers on the WS handshake.
-      const token =
-        url.searchParams.get("token") ||
-        info.req.headers["sec-websocket-protocol"];
+      // The token rides in the Sec-WebSocket-Protocol header, never the URL,
+      // so the 7-day bearer does not land in access logs.
+      const token = info.req.headers["sec-websocket-protocol"];
 
       if (!token) {
         return done(false, 401, "Unauthorized");
       }
 
-      const decoded = jwt.verify(token, process.env.JWT_SECRET);
+      const decoded = jwt.verify(token, process.env.JWT_SECRET, {
+        algorithms: ["HS256"],
+      });
       const user = await prisma.user.findUnique({
         where: { id: decoded.id },
       });

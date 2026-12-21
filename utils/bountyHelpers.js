@@ -334,8 +334,12 @@ class WeeklyBountyQuotaError extends Error {
 // Both creation routes must count and insert in the same transaction. A plain
 // transaction at PostgreSQL's default Read Committed isolation still allows
 // simultaneous requests to consume the same last slot.
-async function createBountyWithQuota(user, args) {
-  if (!hasWeeklyQuota(user.role)) return prisma.bounty.create(args);
+async function createBountyWithQuota(
+  user,
+  args,
+  { enforce = hasWeeklyQuota(user.role) } = {},
+) {
+  if (!enforce) return prisma.bounty.create(args);
 
   for (let attempt = 0; ; attempt++) {
     try {
