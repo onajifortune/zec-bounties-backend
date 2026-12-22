@@ -695,6 +695,16 @@ router.post("/recovery/request-otp", authenticate, async (req, res) => {
       });
     }
 
+    // A fresh passkey signature is needed BEFORE any code is emailed, so a stolen
+    // session cannot trigger codes or burn the daily allowance.
+    await walletKeys.consumeAssertion(
+      prisma,
+      req.user.id,
+      walletKeys.contexts.requestOtp(),
+      req.body?.challengeId,
+      req.body?.assertion,
+    );
+
     const slot = await takeDailySlot(redisClient, req.user.id);
     if (!slot.ok) {
       return res.status(429).json({
@@ -747,6 +757,8 @@ router.post("/recovery/passkey/challenge", authenticate, async (req, res) => {
       )
         return res.status(400).json({ error: "accountName required" });
       context = walletKeys.contexts.recover(accountName);
+    } else if (purpose === "request") {
+      context = walletKeys.contexts.requestOtp();
     } else if (purpose === "enroll") {
       context = walletKeys.contexts.enroll();
     } else if (purpose === "revoke") {

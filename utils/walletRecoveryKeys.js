@@ -26,6 +26,7 @@ function httpError(status, message, code) {
 const contexts = {
   recover: (accountName) => `recover:${accountName}`,
   enroll: () => "enroll",
+  requestOtp: () => "request-otp",
   revoke: (keyId) => `revoke:${keyId}`,
 };
 

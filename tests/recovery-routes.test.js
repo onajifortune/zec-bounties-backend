@@ -17,6 +17,7 @@ function setup({ keys = {}, dailyLimit = 5, audit, wallet } = {}) {
     contexts: {
       recover: (a) => `recover:${a}`,
       enroll: () => "enroll",
+      requestOtp: () => "request-otp",
       revoke: (k) => `revoke:${k}`,
     },
     hasActiveKey: async () => keys.active ?? true,
@@ -26,7 +27,7 @@ function setup({ keys = {}, dailyLimit = 5, audit, wallet } = {}) {
       // like the real one: no challenge or assertion, no go
       if (typeof args[3] !== "string" || !args[4])
         throw Object.assign(new Error("challengeId and assertion required"), { status: 400 });
-      if (keys.reject) throw Object.assign(new Error("Passkey signature rejected"), { status: 403 });
+      if (keys.reject && (!keys.rejectOnly || String(args[2]).startsWith(keys.rejectOnly))) throw Object.assign(new Error("Passkey signature rejected"), { status: 403 });
       return { keyId: "k1" };
     },
     issueChallenge: async (_db, userId, context) => {
@@ -86,11 +87,14 @@ function setup({ keys = {}, dailyLimit = 5, audit, wallet } = {}) {
   return { call, redis, mails, events };
 }
 
+// What the browser sends with a code request once the passkey has signed.
+const SIGNED = { challengeId: "ch1", assertion: { id: "cred" } };
+
 const lastOtp = (mails) => /\b(\d{6})\b/.exec(mails.at(-1).html)[1];
 
 test("request-otp is refused, and nothing is emailed, until a recovery passkey is active", async () => {
   const { call, mails } = setup({ keys: { active: false } });
-  const res = await call("post /recovery/request-otp");
+  const res = await call("post /recovery/request-otp", SIGNED);
   assert.equal(res.statusCode, 403);
   assert.equal(res.body.code, "PASSKEY_REQUIRED");
   assert.equal(mails.length, 0);
@@ -99,7 +103,7 @@ test("request-otp is refused, and nothing is emailed, until a recovery passkey i
 test("request-otp tells the user when their key is still pending", async () => {
   const when = new Date(Date.now() + 3600_000);
   const { call } = setup({ keys: { active: false, pending: { activatesAt: when } } });
-  const res = await call("post /recovery/request-otp");
+  const res = await call("post /recovery/request-otp", SIGNED);
   assert.equal(res.body.code, "PASSKEY_REQUIRED");
   assert.equal(res.body.pendingActivatesAt, when.toISOString());
   assert.match(res.body.error, /not active yet/);
@@ -107,7 +111,7 @@ test("request-otp tells the user when their key is still pending", async () => {
 
 test("request-otp emails a code and escapes the user's name", async () => {
   const { call, mails } = setup();
-  const res = await call("post /recovery/request-otp");
+  const res = await call("post /recovery/request-otp", SIGNED);
   assert.equal(res.statusCode, 200);
   assert.equal(mails.length, 1);
   assert.equal(mails[0].to, "owner@example.com");
@@ -129,22 +133,26 @@ test("the OTP email does not render HTML in the name", async () => {
       "../config/redis": { redisClient: redis },
       "../helpers/recoveryOtpRedis": realOtp,
       "../helpers/recoveryGuard": realGuard,
-      "../utils/walletRecoveryKeys": { hasActiveKey: async () => true },
+      "../utils/walletRecoveryKeys": {
+        contexts: { requestOtp: () => "request-otp" },
+        hasActiveKey: async () => true,
+        consumeAssertion: async () => ({ keyId: "k1" }),
+      },
       "../utils/sendMail": async (m) => mails.push(m),
     },
     { env: { JWT_SECRET: "s" } },
   );
   const chain = routes["post /recovery/request-otp"];
-  await chain[chain.length - 1]({ user: { id: "u1" }, body: {} }, fakeRes());
+  await chain[chain.length - 1]({ user: { id: "u1" }, body: SIGNED }, fakeRes());
   assert.ok(!mails[0].html.includes("<img"));
   assert.match(mails[0].html, /&lt;img/);
 });
 
 test("the daily cap stops further codes, and a refused retry does not use up the day", async () => {
   const { call, mails } = setup({ dailyLimit: 2 });
-  assert.equal((await call("post /recovery/request-otp")).statusCode, 200);
-  assert.equal((await call("post /recovery/request-otp")).statusCode, 200);
-  const third = await call("post /recovery/request-otp");
+  assert.equal((await call("post /recovery/request-otp", SIGNED)).statusCode, 200);
+  assert.equal((await call("post /recovery/request-otp", SIGNED)).statusCode, 200);
+  const third = await call("post /recovery/request-otp", SIGNED);
   assert.equal(third.statusCode, 429);
   assert.match(third.body.error, /Daily recovery limit/);
   assert.equal(mails.length, 2);
@@ -164,7 +172,11 @@ test("a request refused for cooldown gives its daily slot back", async () => {
       "../config/redis": { redisClient: redis },
       "../helpers/recoveryOtpRedis": realOtp,
       "../helpers/recoveryGuard": { ...realGuard, takeDailySlot: (c, id) => realGuard.takeDailySlot(c, id, 2) },
-      "../utils/walletRecoveryKeys": { hasActiveKey: async () => true },
+      "../utils/walletRecoveryKeys": {
+        contexts: { requestOtp: () => "request-otp" },
+        hasActiveKey: async () => true,
+        consumeAssertion: async () => ({ keyId: "k1" }),
+      },
       "../utils/sendMail": async (m) => mails.push(m),
     },
     { env: { JWT_SECRET: "s" } },
@@ -172,7 +184,7 @@ test("a request refused for cooldown gives its daily slot back", async () => {
   const chain = routes["post /recovery/request-otp"];
   const run = async () => {
     const res = fakeRes();
-    await chain[chain.length - 1]({ user: { id: "u1" }, body: {} }, res);
+    await chain[chain.length - 1]({ user: { id: "u1" }, body: SIGNED }, res);
     return res;
   };
   assert.equal((await run()).statusCode, 200);
@@ -182,7 +194,7 @@ test("a request refused for cooldown gives its daily slot back", async () => {
 
 test("verify-otp returns the seed only after passkey, OTP and audit all succeed", async () => {
   const { call, mails, events } = setup();
-  await call("post /recovery/request-otp");
+  await call("post /recovery/request-otp", SIGNED);
   const res = await call("post /recovery/verify-otp", {
     otp: lastOtp(mails),
     accountName: "main",
@@ -193,7 +205,7 @@ test("verify-otp returns the seed only after passkey, OTP and audit all succeed"
   assert.deepEqual(res.body.data, { seed: "the twenty four words" });
 
   // the passkey was checked for THIS wallet
-  const consume = events.find((e) => e[0] === "consumeAssertion");
+  const consume = events.find((e) => e[0] === "consumeAssertion" && e[2] === "recover:main");
   assert.equal(consume[2], "recover:main");
   const audit = events.find((e) => e[0] === "audit");
   assert.equal(audit[1], "wallet.recovery.reveal");
@@ -204,7 +216,7 @@ test("verify-otp returns the seed only after passkey, OTP and audit all succeed"
 
 test("without a passkey proof the OTP is never even checked", async () => {
   const { call, mails, redis } = setup();
-  await call("post /recovery/request-otp");
+  await call("post /recovery/request-otp", SIGNED);
   const otp = lastOtp(mails);
 
   const noProof = await call("post /recovery/verify-otp", { otp, accountName: "main" });
@@ -214,8 +226,9 @@ test("without a passkey proof the OTP is never even checked", async () => {
 });
 
 test("a rejected passkey stops the request before any OTP guess is counted", async () => {
-  const { call, mails, redis } = setup({ keys: { reject: true } });
-  await call("post /recovery/request-otp");
+  // The code request passes; only the reveal-time signature is rejected.
+  const { call, mails, redis } = setup({ keys: { reject: true, rejectOnly: "recover" } });
+  await call("post /recovery/request-otp", SIGNED);
   for (let i = 0; i < 10; i++) {
     const res = await call("post /recovery/verify-otp", {
       otp: "000000",
@@ -233,7 +246,7 @@ test("a rejected passkey stops the request before any OTP guess is counted", asy
 
 test("a correct passkey with a wrong OTP is refused", async () => {
   const { call, mails } = setup();
-  await call("post /recovery/request-otp");
+  await call("post /recovery/request-otp", SIGNED);
   const otp = lastOtp(mails);
   const res = await call("post /recovery/verify-otp", {
     otp: otp === "000000" ? "000001" : "000000",
@@ -247,7 +260,7 @@ test("a correct passkey with a wrong OTP is refused", async () => {
 
 test("if the audit entry cannot be written the seed is not returned", async () => {
   const { call, mails } = setup({ audit: "fail" });
-  await call("post /recovery/request-otp");
+  await call("post /recovery/request-otp", SIGNED);
   const res = await call("post /recovery/verify-otp", {
     otp: lastOtp(mails),
     accountName: "main",
@@ -261,7 +274,7 @@ test("if the audit entry cannot be written the seed is not returned", async () =
 test("when Redis is down recovery is refused, not weakened", async () => {
   const { call, redis } = setup();
   redis.down = true;
-  const req = await call("post /recovery/request-otp");
+  const req = await call("post /recovery/request-otp", SIGNED);
   assert.equal(req.statusCode, 503);
 
   const ver = await call("post /recovery/verify-otp", {
@@ -287,4 +300,34 @@ test("the challenge route validates its purpose and passes the right context", a
     events.filter((e) => e[0] === "issueChallenge").map((e) => e[2]),
     ["recover:main", "enroll", "revoke:k9"],
   );
+});
+
+test("request-otp needs a passkey signature before anything is emailed or counted", async () => {
+  const { call, mails, redis } = setup();
+  const res = await call("post /recovery/request-otp", {});
+  assert.equal(res.statusCode, 400);
+  assert.equal(mails.length, 0);
+  assert.equal(await redis.get("rec:daily:u1"), null, "no daily slot was used");
+});
+
+test("a rejected passkey at request time sends no code and uses no slot", async () => {
+  const { call, mails, redis } = setup({ keys: { reject: true } });
+  const res = await call("post /recovery/request-otp", SIGNED);
+  assert.equal(res.statusCode, 403);
+  assert.equal(mails.length, 0);
+  assert.equal(await redis.get("rec:daily:u1"), null);
+});
+
+test("request-otp checks the signature against the request-otp context", async () => {
+  const { call, events } = setup();
+  await call("post /recovery/request-otp", SIGNED);
+  const consumed = events.find((e) => e[0] === "consumeAssertion");
+  assert.equal(consumed[2], "request-otp");
+});
+
+test("the challenge route accepts purpose request", async () => {
+  const { call, events } = setup();
+  const res = await call("post /recovery/passkey/challenge", { purpose: "request" });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(events.find((e) => e[0] === "issueChallenge"), ["issueChallenge", "u1", "request-otp"]);
 });
